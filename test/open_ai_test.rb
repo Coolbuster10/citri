@@ -167,7 +167,60 @@ class OpenAITest < Minitest::Test
     quiet { 3.times { post(engine, '/v1/completions', prompt: 'x') } }
     assert_equal 3, engine.requests.map { |r, _| r.seed }.uniq.size
     status, _, body = post(engine, '/v1/completions', prompt: 'x' * 16)
-    assert_equal [400, 'prompt has 16 tokens with a context size of 16'], [status, JSON.parse(body).dig('error', 'message')]
+    assert_equal [400, 'request (16 tokens) exceeds the available context size (16 tokens), try increasing it'], [status, JSON.parse(body).dig('error', 'message')]
+  end
+
+  # Clients shorten the chat when they see llama-server's error, and measure it with the other addresses.
+  def test_an_overlong_prompt_is_reported_as_llama_server_does
+    [true, false].each do |stream|
+      status, _, body = post(Engine.new, '/v1/chat/completions', messages: [{role: 'user', content: 'x' * 20}], stream: stream)
+      error = JSON.parse(body)['error']
+      assert_equal [400, 400, 'exceed_context_size_error', 20, 16], [status, *error.values_at('code', 'type', 'n_prompt_tokens', 'n_ctx')]
+      assert_includes error['message'], 'exceeds the available context size'
+    end
+  end
+
+  def test_a_chat_can_be_measured
+    engine = Engine.new
+    chat = {messages: [{role: 'user', content: 'x' * 20}], tools: [], chat_template_kwargs: {}}
+    status, _, body = post(engine, '/v1/chat/completions/input_tokens', chat)
+    assert_equal [200, {'input_tokens' => 20, 'object' => 'response.input_tokens'}], [status, JSON.parse(body)]
+    assert_equal 404, post(engine, '/apply-template', chat).first
+    engine.define_singleton_method(:render) { |request| request.data['messages'].map { |m| m['content'] }.join('|') }
+    engine.define_singleton_method(:tokenize) { |text, special:, parse:| [*(0 if special), *text.bytes, *(1 if parse)] }
+    engine.define_singleton_method(:detokenize) { |ids| ids.pack('C*') }
+    assert_equal({'prompt' => 'x' * 20}, JSON.parse(post(engine, '/apply-template', chat).last))
+    assert_equal({'tokens' => [0, 97, 1]}, JSON.parse(post(engine, '/tokenize', content: 'a', add_special: true).last))
+    assert_equal({'tokens' => [97]}, JSON.parse(post(engine, '/tokenize', content: 'a', parse_special: false).last))
+    assert_equal({'tokens' => []}, JSON.parse(post(engine, '/tokenize', content: '').last))
+    assert_equal({'content' => 'ab'}, JSON.parse(post(engine, '/detokenize', tokens: [97, 98]).last))
+    assert_equal 400, post(engine, '/tokenize', content: 3).first
+    assert_equal 400, post(engine, '/detokenize', tokens: ['a']).first
+    assert_equal 405, engine.call(Rack::MockRequest.env_for('/tokenize')).first
+    assert_empty engine.requests
+  end
+
+  def test_a_server_that_stops_says_so_in_the_answer
+    engine = Engine.new(pieces: %w[a b c])
+    engine.define_singleton_method(:complete) do |*args, &emit|
+      super(*args) { |field, value| emit.call(field, value); stop_answers('no memory') }
+    end
+    _, _, body = quiet { post(engine, '/v1/completions', prompt: 'x', stream: true) }
+    assert_includes body, 'no memory'
+    assert_includes body, '"text":"a"'
+    refute_includes body, '"text":"b"'
+    refute_includes body, '"finish_reason":"stop"'
+    assert body.end_with?("data: [DONE]\n\n")
+    assert_empty engine.send(:streams)
+  end
+
+  def test_only_engines_that_can_continue_a_message_are_asked_to
+    chat = {messages: [{role: 'user', content: 'a'}, {role: 'assistant', content: 'b'}], continue_final_message: true, add_generation_prompt: false}
+    engine = Engine.new(pieces: %w[c])
+    assert_equal 400, post(engine, '/v1/chat/completions', chat).first
+    engine.define_singleton_method(:continues_messages?) { true }
+    assert_equal 200, quiet { post(engine, '/v1/chat/completions', chat) }.first
+    assert_equal 400, post(engine, '/v1/chat/completions', chat.merge(add_generation_prompt: true)).first
   end
 
   def test_rejects_bad_requests_before_streaming

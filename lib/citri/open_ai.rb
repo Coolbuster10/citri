@@ -22,6 +22,11 @@ module Citri
   #   parallel                 how many complete may run at a time, on threads of
   #                            their own; the others wait (default 1)
   #   prompt_cache             optionally, its PromptCache, for the slot actions
+  #   continues_messages?      whether prepare can leave the last assistant message
+  #                            open, for continue_final_message (default false)
+  #   render(request), tokenize(text, special:, parse:), detokenize(ids)
+  #                            optionally, for llama-server's /apply-template,
+  #                            /tokenize and /detokenize
   #   close
   #
   # complete reports the prompt and each token through timings. Output buffers
@@ -29,7 +34,18 @@ module Citri
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
-    ROUTES = %w[/v1 /props /slots /health /tools].freeze
+    TEXT_TOOLS = {'/apply-template' => :render, '/tokenize' => :tokenize, '/detokenize' => :detokenize}.freeze
+    ROUTES = [*%w[/v1 /props /slots /health /tools], *TEXT_TOOLS.keys].freeze
+
+    # Reported as llama-server does, so that clients can shorten the chat.
+    class ContextOverflow < ArgumentError
+      attr_reader :fields
+
+      def initialize(tokens, size)
+        @fields = {code: 400, type: 'exceed_context_size_error', n_prompt_tokens: tokens, n_ctx: size}
+        super("request (#{tokens} tokens) exceeds the available context size (#{size} tokens), try increasing it")
+      end
+    end
 
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols. cache_key is deprecated:
@@ -153,7 +169,14 @@ module Citri
       self
     end
 
+    # Ends the streams with this error at once, for a server that has to stop.
+    # Without it a client could take the end of the connection for the end of the answer.
+    def stop_answers(message)
+      CREATE.synchronize { streams.values }.each { |stop| stop.call(message) }
+    end
+
     def parallel = 1
+    def continues_messages? = false
 
     # The directory of saved sessions (--slot-save-path), or nil.
     attr_accessor :slot_save_path
@@ -183,20 +206,24 @@ module Citri
                when %r{\A/slots/([^/]+)\z} then return slot_action($1, env, method)
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{model_id}" then model
-               when '/v1/chat/completions', '/v1/completions'
+               when '/v1/chat/completions', '/v1/completions', '/v1/chat/completions/input_tokens', *TEXT_TOOLS.keys
+                 return openai_error(404, 'Unknown endpoint') if TEXT_TOOLS[route] && !respond_to?(TEXT_TOOLS[route])
                  return openai_error(405, 'Use POST') unless method == 'POST'
                  return openai_error(415, 'Expected application/json') unless env['CONTENT_TYPE'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(env['rack.input'].read.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  # The server has one model, so any model name selects it, as in
                  # llama-server; many clients send a fixed name.
-                 return completion(data, route == '/v1/chat/completions')
+                 return completion(data, route == '/v1/chat/completions') if %w[/v1/chat/completions /v1/completions].include?(route)
+                 return [200, {'content-type' => 'application/json'}, [JSON.generate(text_tool(route, data))]]
                else return openai_error(404, 'Unknown endpoint')
                end
       return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
       [200, {'content-type' => 'application/json'}, [JSON.generate(result)]]
     rescue JSON::ParserError
       openai_error(400, 'Invalid JSON')
+    rescue ContextOverflow => e
+      [400, {'content-type' => 'application/json'}, [JSON.generate(error: {message: e.message, **e.fields})]]
     rescue ArgumentError => e
       openai_error(400, e.message)
     rescue StandardError => e
@@ -210,6 +237,9 @@ module Citri
     private_constant :CREATE
     # The requests that run.
     def running = @running || CREATE.synchronize { @running ||= Semaphore.new(parallel) }
+
+    # How to end each stream that is open.
+    def streams = @streams ||= {}.compare_by_identity
 
     # The one slot, for saving, whatever parallel is.
     def slots = [{id: 0, is_processing: running.busy?, n_ctx: context_size}]
@@ -251,14 +281,42 @@ module Citri
        [JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})]]
     end
 
+    # llama-server's helpers around a prompt. Clients measure a chat with them
+    # to know when to shorten it.
+    def text_tool(route, data)
+      case route
+      when '/tokenize'
+        text = data['content']
+        raise ArgumentError, 'expected text content' unless text.is_a?(String)
+        raise ArgumentError, 'with_pieces is unsupported' if data['with_pieces']
+        special = data.fetch('add_special', false)
+        {tokens: text.empty? && !special ? [] : tokenize(text, special: special, parse: data.fetch('parse_special', true))}
+      when '/detokenize'
+        ids = data['tokens']
+        raise ArgumentError, 'expected an array of token ids' unless ids.is_a?(Array) && ids.all? { |id| id.is_a?(Integer) && id >= 0 }
+        {content: detokenize(ids)}
+      else
+        check_continuation(data)
+        request = Request.new(chat: true, data: data, sampling: {}, stops: [])
+        return {prompt: render(request)} if route == '/apply-template'
+        {input_tokens: prepare(request).prompt_tokens, object: 'response.input_tokens'}
+      end
+    end
+
+    def check_continuation(data)
+      resume = data['continue_final_message']
+      raise ArgumentError, 'continue_final_message must be boolean' unless [true, false, nil].include?(resume)
+      raise ArgumentError, 'cannot set both add_generation_prompt and continue_final_message' if resume && data['add_generation_prompt']
+      return if continues_messages? || !resume && data['add_generation_prompt'] != false
+      raise ArgumentError, 'continuing a partial assistant message is unsupported'
+    end
+
     def completion(data, chat)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
       end
-      if data['continue_final_message'] || data['add_generation_prompt'] == false
-        raise ArgumentError, 'continuing a partial assistant message is unsupported'
-      end
+      check_continuation(data)
       raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
       raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       stream = data.fetch('stream',false)
@@ -288,7 +346,7 @@ module Citri
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
       room = context_size - prompt_tokens
-      raise ArgumentError, "prompt has #{prompt_tokens} tokens with a context size of #{context_size}" unless room.positive?
+      raise ContextOverflow.new(prompt_tokens, context_size) unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
@@ -364,6 +422,11 @@ module Citri
         rescue SystemCallError, IOError
           gone = true
         end
+        stop = lambda do |message|
+          queue << "data: #{JSON.generate(error: {type: 'server_error', message: message})}\n\n" << "data: [DONE]\n\n" << :end
+          gone = true
+        end
+        CREATE.synchronize { streams[queue] = stop }
         write = lambda do |data|
           raise Cancelled if gone
           queue << data
@@ -400,6 +463,7 @@ module Citri
       rescue Cancelled
         # The client closed the stream.
       ensure
+        CREATE.synchronize { streams.delete(queue) }
         queue&.push(:end)
         writer&.join
         stream.close rescue nil
