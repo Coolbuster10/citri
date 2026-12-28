@@ -855,6 +855,159 @@ class PromptCacheTest < Minitest::Test
     known.size
   end
 
+  # A target whose snapshots finish on a thread, once the gate opens.
+  class DeferringTarget < Target
+    attr_accessor :gate, :copies
+    def begin_snapshot
+      @copies = @copies.to_i+1
+      saved, gate = snapshot, @gate
+      lambda do
+        gate&.pop
+        saved
+      end
+    end
+  end
+
+  def write_back(c)
+    c.write_back
+    c.instance_variable_get(:@writer).value
+  end
+
+  def checkpoints(c) = c.instance_variable_get(:@checkpoints).keys
+
+  def test_an_idle_conversation_is_saved_before_another_needs_its_place
+    target = DeferringTarget.new
+    c = cache(target, storage: :ram)
+    warm(c, a = [1]*20_000)
+    target.prefill([2]*300) {}
+    write_back(c)
+    verify(c)
+    assert_equal [20_299, 20_299], [target.position, checkpoints(c).max]
+    target.moved.then do |moved|
+      assert_equal 20_299, moved
+      def target.snapshot = caller_locations.any? { |l| l.label == 'park' } ? raise('parked with a copy') : super
+      warm(c, [3, 3])
+      assert_equal moved, target.moved
+    end
+    assert_equal 20_299, warm(c, a[0...-1] + [2]*300 + [4])
+  ensure
+    c&.close
+  end
+
+  def test_going_on_abandons_the_copy
+    target = DeferringTarget.new
+    c = cache(target, storage: :ram)
+    warm(c, [1, 2, 3])
+    c.send(:join_pending_snapshot)
+    target.prefill([3, 4]) {}
+    target.gate = Queue.new
+    write_back(c)
+    assert_equal [2, 4], checkpoints(c)
+    copy = c.instance_variable_get(:@pending_snapshot)
+    target.gate = nil
+    assert_equal 4, warm(c, [1, 2, 3, 4, 5, 6])
+    refute copy.alive?
+    refute_includes checkpoints(c), 4
+    assert_equal 0, warm(c, [9, 9])
+    assert_equal 5, warm(c, [1, 2, 3, 4, 5, 7])
+  ensure
+    c&.close
+  end
+
+  # Only the write-back is abandoned, not the copy of a prompt's end.
+  def test_going_on_keeps_other_copies
+    target = DeferringTarget.new
+    c = cache(target, storage: :ram)
+    warm(c, [1]*3)
+    target.prefill([2]*20_000) {}
+    write_back(c)
+    target.gate = Queue.new
+    c.generate(ids = [1]*2 + [2]*20_000 + [3]*3_000, 0, sampling: nil, seed: 1, reuse: true)
+    copy = c.instance_variable_get(:@pending_snapshot)
+    assert copy.alive?
+    gate, target.gate = target.gate, nil
+    target.prefill([8, 9]) {} # A short reply, which the next prompt replaces.
+    later = Thread.new { sleep 0.05; gate << true }
+    assert_equal ids.size-1, warm(c, ids[0...-1] + [5, 6])
+    assert copy.value
+  ensure
+    later&.join
+    c&.close
+  end
+
+  def test_what_is_not_saved_ahead
+    c = cache(plain = Target.new, storage: :ram)
+    warm(c, [1, 2, 3])
+    write_back(c)
+    assert_nil plain.moved
+    c.close
+    c = cache(target = DeferringTarget.new, storage: :file)
+    warm(c, [1, 2, 3])
+    write_back(c)
+    assert_nil target.moved
+    c.close
+    # Without room, it gives up nothing for that.
+    c = cache(target = DeferringTarget.new, storage: :ram)
+    warm(c, [1, 2, 3])
+    target.prefill([3, 4]) {}
+    c.instance_variable_set(:@budget, 16+4*8+15)
+    write_back(c)
+    assert_nil target.moved
+    assert_equal [2], checkpoints(c)
+    # A request that waits stops it.
+    c.instance_variable_set(:@budget, 1 << 20)
+    gpu = c.instance_variable_get(:@gpu)
+    def gpu.wanted? = true
+    write_back(c)
+    assert_nil target.moved
+    verify(c)
+  ensure
+    c&.close
+  end
+
+  def test_only_the_next_slot_is_saved_ahead_once_all_are_taken
+    c = SlotCache.new(2, storage: :ram)
+    ask(c, a = [1]*600)
+    slots = c.slots
+    def slots.begin_snapshot(slot:) = snapshot(slot: slot).then { |saved| -> { saved } }
+    write_back(c)
+    assert_equal 0, slots.moved
+    ask(c, [2]*600)
+    write_back(c)
+    assert_equal [slots.all[0].position, nil], slots.all.map(&:moved)
+    assert_equal 1, c.instance_variable_get(:@slot)
+    # It is saved once.
+    moved = slots.moved
+    write_back(c)
+    assert_equal moved, slots.moved
+    ask(c, [3]*600)
+    assert_equal moved, slots.moved
+    verify(c)
+    ask(c, a + [5])
+    assert_operator c.cached_tokens, :>=, 599
+    verify(c)
+  ensure
+    c&.close
+  end
+
+  def test_random_conversations_with_copies_ahead
+    random = Random.new(7)
+    c = cache(target = DeferringTarget.new, storage: :ram)
+    c.instance_variable_set(:@budget, 2_000_000)
+    chats = 5.times.map { |i| [i]*random.rand(1..20_000) }
+    200.times do
+      ids = chats[random.rand(5)]
+      ids.concat([random.rand(5)]*random.rand(1..2_000)) if ids.size < 40_000
+      warm(c, ids)
+      target.prefill([7]*random.rand(1..50)) {}
+      write_back(c) if random.rand < 0.8
+      verify(c)
+    end
+    assert_operator target.copies, :>, 100
+  ensure
+    c&.close
+  end
+
   def test_known_tokens
     each_storage do |storage|
       c = cache(storage: storage)

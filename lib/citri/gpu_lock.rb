@@ -27,13 +27,24 @@ module Citri
       end
       yield
     ensure
-      @lock.synchronize do
-        [@entries, @waiting].each { |list| list.delete(entry) }
-        @holder = nil if @holder.equal?(entry)
-        @following = nil if @following.equal?(entry)
-        @changed.broadcast
-      end
+      leave(entry)
     end
+
+    # Runs the block if no request uses the GPU or waits for it.
+    def if_idle
+      entry = Entry.new
+      @lock.synchronize do
+        return unless @entries.empty?
+        entry.used = 0.0
+        @entries << entry
+        take(entry)
+      end
+      yield
+    ensure
+      leave(entry)
+    end
+
+    def wanted? = @lock.synchronize { !@waiting.empty? }
 
     # Whether the holder should hand it over.
     def due? = @lock.synchronize { !@waiting.empty? && clock-@holder.since >= @slice }
@@ -51,6 +62,15 @@ module Citri
     end
 
     private
+
+    def leave(entry)
+      @lock.synchronize do
+        [@entries, @waiting].each { |list| list.delete(entry) }
+        @holder = nil if @holder.equal?(entry)
+        @following = nil if @following.equal?(entry)
+        @changed.broadcast
+      end
+    end
 
     def take(entry)
       @waiting << entry

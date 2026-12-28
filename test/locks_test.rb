@@ -52,6 +52,22 @@ class LocksTest < Minitest::Test
     end
   end
 
+  def test_idle_work_runs_only_while_nobody_else_is_there
+    gpu, gate = Citri::GPULock.new, Queue.new
+    assert_equal :ran, gpu.if_idle { :ran }
+    holder = waiting { gpu.synchronize { gate.pop } }
+    assert_nil gpu.if_idle { flunk }
+    gate << true
+    finish(holder)
+    request = nil
+    gpu.if_idle do
+      refute gpu.wanted?
+      request = waiting { gpu.synchronize { :ran } }
+      assert gpu.wanted?
+    end
+    assert_equal :ran, Timeout.timeout(5) { request.value }
+  end
+
   def test_an_error_gives_the_gpu_back
     gpu = Citri::GPULock.new
     assert_raises(RuntimeError) { gpu.synchronize { raise 'x' } }
