@@ -195,6 +195,8 @@ module Citri
   # engine prefills the next segment or decodes, so neither may write that
   # staging, and joins the thread before the next snapshot, restore, park,
   # resume or release. Otherwise, and for parking, the cache calls snapshot.
+  # write_back needs it too, and may kill the thread, for which it is best that
+  # the callable copies in pieces, without holding Ruby's lock.
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = 8192
@@ -222,6 +224,7 @@ module Citri
       @gpu = GPULock.new
       @sessions = []
       @clock = @used = 0 # now, and when the live conversation came
+      @writer = @written = nil # write_back's thread, and the block whose snapshot it left pending
       @checkpoints, @pieces = {}, []
       @prompt_end = 0
       @slot, @residents = 0, {} # the live conversation's, and the others by slot
@@ -243,7 +246,23 @@ module Citri
     # tokens and bytes read.
     def restore_session(path) = @gpu.synchronize { read_session(path) }
 
+    # Saves the conversation that would leave its slot next, so that the request
+    # that needs the slot does not wait for that. For after a response: it runs
+    # on a thread, only while no request uses the GPU, only if all slots are
+    # taken, and only where the budget has room without giving up anything. A
+    # request that comes waits for the piece being saved at most, and one that
+    # goes on with this conversation has the rest abandoned.
+    def write_back
+      return if @writer&.alive?
+      @writer = Thread.new do
+        @gpu.if_idle { save_next_to_leave }
+      rescue StandardError => e
+        warn "citri: saving an idle conversation failed: #{e.full_message}"
+      end
+    end
+
     def close
+      @writer&.join
       release_graph
       discard(@sessions.last) until @sessions.empty?
       @blocks.close
@@ -322,14 +341,12 @@ module Citri
     end
 
     def generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit)
-      # Restoring, parking and resuming reuse the state staging that a
-      # deferred snapshot may still be reading.
-      join_pending_snapshot
       sampling = prepare_sampling(sampling, ids)
       boundary = ids.size - 1
       @bound, @timings, @request = [sampling, boundary], timings, turn
       bind(*@bound, **on) if on.empty? || !@target
       position = select_session(ids,boundary,reuse)
+      abandon_write_back
       unless position == live_position
         restore(position)
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
@@ -508,7 +525,7 @@ module Citri
 
     def join_pending_snapshot
       @pending_snapshot&.join
-      @pending_snapshot = nil
+      @pending_snapshot = @written = nil
     end
 
     # Replacing the table releases the checkpoints that leave it.
@@ -533,8 +550,7 @@ module Citri
     # comment for when it is joined); reading the block waits for it.
     def snapshot(defer: false)
       join_pending_snapshot
-      if defer && !@file_backed &&
-         states.all? { |s| s.respond_to?(:begin_snapshot) }
+      if defer && defers?
         finishers = states.map { |state| state.begin_snapshot(**on) }
         thread = Thread.new { finishers.map(&:call) }
         thread.report_on_exception = false
@@ -544,8 +560,12 @@ module Citri
       @blocks.add(state_bytes, states.map { |state| state.snapshot(**on) })
     end
 
+    def defers? = !@file_backed && states.all? { |s| s.respond_to?(:begin_snapshot) }
+
     # Position 0 has no checkpoint: nil states reset the target and drafter.
+    # This writes the staging that a deferred snapshot may be reading.
     def restore(position)
+      join_pending_snapshot
       block = @checkpoints[position]
       rewind(position, block ? @blocks.read(block) : [])
     end
@@ -788,6 +808,54 @@ module Citri
       self.checkpoints = @checkpoints.reject { |_,other| other.equal?(block) }
     end
 
+    # Has the last piece saved anew if it can be longer now, for few pieces.
+    def drop_short_piece(size)
+      while @pieces.last&.last&.refs == 1 && saved_kv < size && saved_kv % SPACING != 0 && !@checkpoints.key?(saved_kv)
+        @blocks.release(@pieces.pop.last)
+      end
+    end
+
+    # For write_back: what park would save of the conversation in the slot that
+    # it would be called for.
+    def save_next_to_leave
+      return unless @target && defers?
+      last, slot = @slot, spare_slot
+      return if tokens_in(slot).empty?
+      use(slot)
+      save_ahead unless @saved
+    rescue StandardError
+      # As after a request that failed.
+      release_graph
+      raise
+    ensure
+      use(last) if last && @target
+    end
+
+    def save_ahead
+      size = live_tokens.size
+      trim_pieces(size)
+      bytes = @target.kv_bytes(size)-@target.kv_bytes(saved_kv)
+      bytes += state_bytes unless @checkpoints[size]
+      return if @blocks.bytes+bytes > @budget
+      drop_short_piece(size)
+      until saved_kv == size
+        return if @gpu.wanted?
+        save_pieces(saved_kv, [(saved_kv/SPACING+1)*SPACING, size].min)
+      end
+      return if @gpu.wanted? || @checkpoints[size]
+      @written = @checkpoints[size] = snapshot(defer: true)
+    end
+
+    # The live conversation goes on, so that it needs no checkpoint where it
+    # was. One that is complete goes as any other does.
+    def abandon_write_back
+      position = @checkpoints.key(@written) if @written && @pending_snapshot.alive?
+      return unless position
+      @pending_snapshot.kill
+      join_pending_snapshot
+      @blocks.release(@checkpoints.delete(position))
+    end
+
     # Keeps the conversation on the device as a session, if the budget allows.
     # It stays the live one, sharing the session's blocks, and returns the
     # session. moving: bytes in
@@ -798,10 +866,7 @@ module Citri
       tokens = live_tokens
       trim_pieces(tokens.size)
       return if tokens.empty?
-      # Save the last piece anew if it can be longer now, for few pieces.
-      while @pieces.last&.last&.refs == 1 && saved_kv < tokens.size && saved_kv % SPACING != 0 && !@checkpoints.key?(saved_kv)
-        @blocks.release(@pieces.pop.last)
-      end
+      drop_short_piece(tokens.size)
       return if @target.kv_bytes(tokens.size)+state_bytes > @budget
       bytes = @target.kv_bytes(tokens.size)-@target.kv_bytes(saved_kv)-moving
       bytes += state_bytes unless @checkpoints[tokens.size]
