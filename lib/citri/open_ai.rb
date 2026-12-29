@@ -66,6 +66,16 @@ module Citri
         report_progress
       end
 
+      # Decode progress for observers: tokens decoded so far and ms of decode,
+      # measured exactly like Timings#to_h does. predicted_ms is 0 until the
+      # second token (steps = predicted_n - 1 is 0 at the first token).
+      def decode_progress
+        return { predicted_n: 0, predicted_ms: 0.0 } unless @decode_start
+        steps = [@predicted_n - 1, 0].max
+        { predicted_n: @predicted_n,
+          predicted_ms: steps.positive? ? @last_token - @decode_start - @excluded_decode : 0.0 }
+      end
+
       # Runs the block, whose time counts as neither prefill nor decode: an
       # engine's work that is neither, such as moving weights in and out
       # of GPU memory.
@@ -318,7 +328,7 @@ module Citri
             end
             observed = emit
             emit = lambda do |field, value|
-              notify(:progress, id: id, field: field)
+              notify(:progress, id: id, field: field, **timings.decode_progress)
               observed.call(field, value)
             end
           end
