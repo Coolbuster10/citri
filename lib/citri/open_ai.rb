@@ -26,6 +26,10 @@ module Citri
   #
   # complete reports the prompt and each token through timings. Output buffers
   # text for it.
+  #
+  # Why a request failed goes to rack.errors; ErrorLog adds the request and the
+  # status. So an engine raises if a request fails, calls request.errors.puts if
+  # one succeeds with a problem, and uses warn for what is not about a request.
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
@@ -33,8 +37,9 @@ module Citri
 
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols. cache_key is deprecated:
-    # the prompt cache goes by the prompt alone.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, keyword_init: true)
+    # the prompt cache goes by the prompt alone. errors is rack.errors, for the
+    # problems of a request that does not fail.
+    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, :errors, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n
@@ -184,24 +189,23 @@ module Citri
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{model_id}" then model
                when '/v1/chat/completions', '/v1/completions'
-                 return openai_error(405, 'Use POST') unless method == 'POST'
-                 return openai_error(415, 'Expected application/json') unless env['CONTENT_TYPE'].to_s.split(';').first == 'application/json'
+                 return openai_error(env, 405, 'Use POST') unless method == 'POST'
+                 return openai_error(env, 415, 'Expected application/json') unless env['CONTENT_TYPE'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(env['rack.input'].read.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  # The server has one model, so any model name selects it, as in
                  # llama-server; many clients send a fixed name.
-                 return completion(data, route == '/v1/chat/completions')
-               else return openai_error(404, 'Unknown endpoint')
+                 return completion(env, data, route == '/v1/chat/completions')
+               else return openai_error(env, 404, 'Unknown endpoint')
                end
-      return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
+      return openai_error(env, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       [200, {'content-type' => 'application/json'}, [JSON.generate(result)]]
     rescue JSON::ParserError
-      openai_error(400, 'Invalid JSON')
+      openai_error(env, 400, 'Invalid JSON')
     rescue ArgumentError => e
-      openai_error(400, e.message)
+      openai_error(env, 400, e.message)
     rescue StandardError => e
-      warn "citri: #{e.full_message}"
-      openai_error(500, 'Inference failed')
+      openai_error(env, 500, 'Inference failed', log: e.full_message(highlight: false))
     end
 
     private
@@ -218,18 +222,18 @@ module Citri
     # the session directory, and restore makes a saved one the live session.
     # Both wait until no request runs, so that the live one is complete.
     def slot_action(id, env, method)
-      return openai_error(405, 'Use POST') unless method == 'POST'
+      return openai_error(env, 405, 'Use POST') unless method == 'POST'
       unless slot_save_path
-        return openai_error(501, 'This server does not support slots action. Start it with `--slot-save-path`')
+        return openai_error(env, 501, 'This server does not support slots action. Start it with `--slot-save-path`')
       end
       cache = prompt_cache if respond_to?(:prompt_cache)
-      return openai_error(501, 'This engine cannot save sessions') unless cache.respond_to?(:fingerprint)
-      return openai_error(400, 'Invalid slot ID') unless id == '0'
+      return openai_error(env, 501, 'This engine cannot save sessions') unless cache.respond_to?(:fingerprint)
+      return openai_error(env, 400, 'Invalid slot ID') unless id == '0'
       action = URI.decode_www_form(env['QUERY_STRING'].to_s).to_h['action']
-      return openai_error(400, 'Invalid action') unless %w[save restore].include?(action)
+      return openai_error(env, 400, 'Invalid action') unless %w[save restore].include?(action)
       data = JSON.parse(env['rack.input'].read.to_s)
       filename = data.is_a?(Hash) && data['filename']
-      return openai_error(400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
+      return openai_error(env, 400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
       path = File.join(slot_save_path, filename)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
       tokens, bytes = running.synchronize(running.places) do
@@ -243,15 +247,17 @@ module Citri
                end
       [200, {'content-type' => 'application/json'}, [JSON.generate(result)]]
     rescue ArgumentError, SystemCallError => e
-      openai_error(400, "Unable to #{action} slot: #{e.message}")
+      openai_error(env, 400, "Unable to #{action} slot: #{e.message}")
     end
 
-    def openai_error(status, message, code = nil)
+    # log: what rack.errors gets, where it can say more than the client is told.
+    def openai_error(env, status, message, code = nil, log: message)
+      env['rack.errors'].puts(log)
       [status, {'content-type' => 'application/json'},
        [JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})]]
     end
 
-    def completion(data, chat)
+    def completion(env, data, chat)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -283,7 +289,8 @@ module Citri
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key)
+      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key,
+                            errors: env['rack.errors'])
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
@@ -335,7 +342,7 @@ module Citri
         end
       end
       if stream
-        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, timings, progress)
+        stream_response(env, base, chat, stream_options['include_usage'], live_timings && timings, generate, timings, progress)
       else
         complete_response(base, chat, generate)
       end
@@ -350,7 +357,7 @@ module Citri
     end
 
     # A callable body: the server passes it the connection once the headers are sent.
-    def stream_response(base, chat, include_usage, live_timings, generate, progress, report)
+    def stream_response(env, base, chat, include_usage, live_timings, generate, progress, report)
       body = proc do |stream|
         # A thread writes, so that a slow client does not hold up the engine.
         # The chat UI abandons a stream that sends nothing for a few seconds, as
@@ -389,7 +396,7 @@ module Citri
         rescue Cancelled
           raise
         rescue StandardError => e
-          warn "citri: #{e.full_message}"
+          env['rack.errors'].puts(e.full_message(highlight: false))
           send_event.call(error: {type: 'server_error', message: 'Inference failed'})
           write.call("data: [DONE]\n\n")
           next

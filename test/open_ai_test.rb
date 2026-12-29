@@ -13,7 +13,7 @@ class OpenAITest < Minitest::Test
     include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
     attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
-    attr_accessor :pieces, :failure
+    attr_accessor :pieces, :failure, :problem
 
     def initialize(pieces: [], seed: nil, max_output_tokens: nil)
       @model_id, @context_size, @pieces, @default_seed, @max_output_tokens = 'fake', 16, pieces, seed, max_output_tokens
@@ -33,6 +33,7 @@ class OpenAITest < Minitest::Test
       timings.start_prompt(prepared.prompt_tokens, 0)
       timings.advance_prompt(prepared.prompt_tokens)
       raise failure if failure
+      request.errors.puts(problem) if problem
       timings.finish_prompt
       output = Output.new(request.stops) { |s| yield :content, s }
       reason = catch(:stop) do
@@ -50,7 +51,8 @@ class OpenAITest < Minitest::Test
   end
 
   def post(app, path, data)
-    env = Rack::MockRequest.env_for(path, method: 'POST', input: JSON.generate(data), 'CONTENT_TYPE' => 'application/json')
+    env = Rack::MockRequest.env_for(path, method: 'POST', input: JSON.generate(data), 'CONTENT_TYPE' => 'application/json',
+                                    'rack.errors' => $stderr)
     status, headers, body = app.call(env)
     text = if body.respond_to?(:call)
              io = StringIO.new
@@ -232,6 +234,58 @@ class OpenAITest < Minitest::Test
     end
   end
 
+  # <method> <uri>[ <status>][: <description>]
+  def test_logs_failed_requests
+    Dir.mktmpdir do |ui|
+      File.write(File.join(ui, 'index.html'), '<html>')
+      engine = Engine.new(pieces: %w[he llo])
+      app = Citri::Server.app(engine, ui)
+      log = lambda do |path, data = nil, **options|
+        capture_io do
+          options = {method: 'POST', 'CONTENT_TYPE' => 'application/json', input: data}.merge(options) if data
+          _, _, body = app.call(Rack::MockRequest.env_for(path, 'rack.errors' => $stderr, **options))
+          body.call(StringIO.new) if body.respond_to?(:call)
+        end.last.gsub(/^citri cmpl-.*\n/, '')
+      end
+      completions = '/v1/completions'
+      assert_empty log.('/')
+      assert_empty log.(completions, '{"prompt": "x"}')
+      assert_empty log.(completions, '{"prompt": "x", "stream": true}')
+      assert_equal "POST #{completions} 400: prompt has 16 tokens with a context size of 16\n", log.(completions, JSON.generate(prompt: 'x'*16))
+      assert_equal "POST #{completions} 400: Invalid JSON\n", log.(completions, '{')
+      assert_equal "GET #{completions} 405: Use POST\n", log.(completions)
+      assert_equal "GET /v1/other?a=b 404: Unknown endpoint\n", log.('/v1/other?a=b')
+      assert_equal "GET /missing.js 404\n", log.('/missing.js')
+      assert_equal "GET /a\\x0aPOST\\x20/b 404\n", log.('/', 'PATH_INFO' => "/a\nPOST /b")
+      engine.problem = 'odd reply'
+      [false, true].each { |stream| assert_equal "POST #{completions} 200: odd reply\n", log.(completions, JSON.generate(prompt: 'x', stream: stream)) }
+      engine.failure = IOError.new('spill failed')
+      # The client is told less than the log. A stream's status was sent before.
+      assert_match(%r{\APOST #{completions} 500: \S+open_ai_test.rb:\d+:in .*spill failed \(IOError\)\n\s+from }, log.(completions, '{"prompt": "x"}'))
+      assert_match(%r{\APOST #{completions} 200: \S+open_ai_test.rb:\d+:in .*spill failed \(IOError\)\n\s+from }, log.(completions, '{"prompt": "x", "stream": true}'))
+    end
+  end
+
+  def test_error_log_holds_descriptions_until_the_status
+    io = StringIO.new
+    errors = nil
+    app = Citri::ErrorLog.new(lambda do |env|
+      errors = env['rack.errors']
+      errors.puts('one')
+      errors.puts('two')
+      assert_empty io.string
+      raise 'broken' if env['PATH_INFO'] == '/raise'
+      [200, {}, []]
+    end)
+    app.call(Rack::MockRequest.env_for('/x', 'rack.errors' => io))
+    assert_equal "GET /x 200: one\nGET /x 200: two\n", io.string
+    errors.puts('three')
+    assert_equal "GET /x 200: three\n", io.string.lines.last
+    io.string = +''
+    assert_raises(RuntimeError) { app.call(Rack::MockRequest.env_for('/raise', 'rack.errors' => io)) }
+    assert_equal "GET /raise: one\nGET /raise: two\n", io.string
+  end
+
   def test_loopback_listener_checks_host_before_serving_ui_or_api
     Dir.mktmpdir do |ui|
       File.write(File.join(ui, 'index.html'), 'hello')
@@ -245,7 +299,7 @@ class OpenAITest < Minitest::Test
       _, log = capture_io do
         hosts.each do |host|
           %w[/ /health /v1/chat/completions].each do |path|
-            env = Rack::MockRequest.env_for(path, 'HTTP_X_FORWARDED_HOST' => 'localhost')
+            env = Rack::MockRequest.env_for(path, 'HTTP_X_FORWARDED_HOST' => 'localhost', 'rack.errors' => $stderr)
             env.delete('HTTP_HOST')
             env['HTTP_HOST'] = host if host
             status, _, body = app.call(env)
@@ -254,8 +308,8 @@ class OpenAITest < Minitest::Test
           end
         end
       end
-      assert_equal hosts.size * 3, log.scan(/^citri: .* refused: /).size
-      assert_includes log, 'citri: A request without Host refused'
+      assert_equal hosts.size * 3, log.scan(%r{^GET /\S* 400: .* refused: }).size
+      assert_includes log, 'GET /health 400: A request without Host refused'
       assert_empty engine.requests
     end
   end
@@ -265,9 +319,9 @@ class OpenAITest < Minitest::Test
       %w[localhost ::1 127.0.0.2].each do |host|
         app = Citri::Server.app(Engine.new, ui, host: host)
         _, log = capture_io do
-          assert_equal 400, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org'))[0]
+          assert_equal 400, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org', 'rack.errors' => $stderr))[0]
         end
-        assert_includes log, 'citri: Host "example.org" refused'
+        assert_includes log, 'GET /health 400: Host "example.org" refused'
       end
       %w[0.0.0.0 ::].each do |host|
         app = Citri::Server.app(Engine.new, ui, host: host)
@@ -408,6 +462,17 @@ class OpenAITest < Minitest::Test
     assert_equal 'hello', reply.dig('choices', 0, 'text')
     error = assert_raises(Citri::LocalClient::Error) { client.post('/v1/completions', prompt: '') }
     assert_equal 'expected a nonempty text prompt', error.message
+    # A failed run raises too, streamed or not, with what the server would log.
+    engine.failure = IOError.new('spill failed')
+    [false, true].each do |stream|
+      _, log = capture_io do
+        error = assert_raises(Citri::LocalClient::Error) do
+          client.post('/v1/completions', prompt: 'x', stream: stream, &(proc { |event| refute event['error'] } if stream))
+        end
+        assert_match(/spill failed \(IOError\)\n\s+from /, error.message)
+      end
+      assert_empty log
+    end
   end
 
   def test_event_parser_joins_partial_writes
