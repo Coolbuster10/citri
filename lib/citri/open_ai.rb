@@ -38,6 +38,9 @@ module Citri
     ROUTES = [*%w[/v1 /props /slots /health /tools], *TEXT_TOOLS.keys].freeze
 
     # Reported as llama-server does, so that clients can shorten the chat.
+    # An answer that could not be finished, with a message for whoever reads the chat.
+    AnswerFailed = Class.new(StandardError)
+
     class ContextOverflow < ArgumentError
       attr_reader :fields
 
@@ -228,7 +231,7 @@ module Citri
       openai_error(400, e.message)
     rescue StandardError => e
       warn "citri: #{e.full_message}"
-      openai_error(500, 'Inference failed')
+      openai_error(500, e.is_a?(AnswerFailed) ? e.message : 'Inference failed')
     end
 
     private
@@ -453,7 +456,7 @@ module Citri
           raise
         rescue StandardError => e
           warn "citri: #{e.full_message}"
-          send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+          send_event.call(error: {type: 'server_error', message: e.is_a?(AnswerFailed) ? e.message : 'Inference failed'})
           write.call("data: [DONE]\n\n")
           next
         end
