@@ -66,6 +66,12 @@ module Citri
         report_progress
       end
 
+      # The tokens decoded so far, and the ms from the first to the last.
+      def decode_progress
+        {predicted_n: @predicted_n,
+         predicted_ms: @predicted_n > 1 ? @last_token - @decode_start - @excluded_decode : 0.0}
+      end
+
       # Runs the block, whose time counts as neither prefill nor decode: an
       # engine's work that is neither, such as moving weights in and out
       # of GPU memory.
@@ -101,7 +107,7 @@ module Citri
       def to_h
         prompt_ms = @prompt_n.positive? ? @decode_start - @start - @excluded_prompt : 0.0
         steps = [@predicted_n - 1, 0].max
-        decode_ms = steps.positive? ? @last_token - @decode_start - @excluded_decode : 0.0
+        decode_ms = decode_progress[:predicted_ms]
         {cache_n: @cache_n, prompt_n: @prompt_n, prompt_ms: prompt_ms,
          prompt_per_token_ms: @prompt_n.positive? ? prompt_ms / @prompt_n : 0.0,
          prompt_per_second: prompt_ms.positive? ? 1000 * @prompt_n / prompt_ms : 0.0,
@@ -149,7 +155,8 @@ module Citri
     # logged and skipped. Events, with the request's id in fields:
     #   :start    prompt_tokens:, limit:
     #   :progress processed:, total: while the prompt fills; field: (:content,
-    #             :reasoning_content or :tool_calls) for each piece of output
+    #             :reasoning_content or :tool_calls), predicted_n: and
+    #             predicted_ms: (as in timings) for each piece of output
     #   :finish   finish: (the finish reason, 'error' or 'disconnect'), usage:
     #             (nil unless it finished), timings: (Timings#to_h, nil if it
     #             failed before the prompt), error: (the exception's class name)
@@ -318,7 +325,7 @@ module Citri
             end
             observed = emit
             emit = lambda do |field, value|
-              notify(:progress, id: id, field: field)
+              notify(:progress, id: id, field: field, **timings.decode_progress)
               observed.call(field, value)
             end
           end

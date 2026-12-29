@@ -347,12 +347,29 @@ class OpenAITest < Minitest::Test
     id = events.first.last[:id]
     assert events.all? { |_, fields| fields[:id] == id }
     assert_equal({id: id, prompt_tokens: 3, limit: 13}, events.first.last)
-    assert_equal [{id: id, field: :content}] * 2, events.select { |_, f| f.key?(:field) }.map(&:last)
+    assert_equal [{id: id, field: :content}] * 2, events.select { |_, f| f.key?(:field) }.map { |_, f| f.slice(:id, :field) }
     finish = events.last.last
     assert_equal ['stop', nil], finish.values_at(:finish, :error)
     assert_equal 2, finish.dig(:usage, :completion_tokens)
     assert_equal 2, finish.dig(:timings, :predicted_n)
     refute finish[:timings].key?(:draft_n)
+  end
+
+  def test_observers_see_live_decode_progress
+    engine = Engine.new(pieces: %w[a b c])
+    events = []
+    engine.observe { |event, fields| events << [event, fields] }
+    quiet do
+      post(engine, "/v1/completions", {"prompt" => "abcd"})
+    end
+    decodes = events.select { |event, f| event == :progress && f.key?(:field) }.map(&:last)
+    assert_equal [1, 2, 3], decodes.map { |f| f[:predicted_n] }, "predicted_n current per piece"
+    finish = events.last.last
+    assert_equal 3, finish.dig(:timings, :predicted_n)
+    n, ms = decodes.last.values_at(:predicted_n, :predicted_ms)
+    refute_equal 0.0, ms, "decode time measured"
+    assert_in_delta finish.dig(:timings, :predicted_per_second),
+                    1000.0 * (n - 1) / ms, 0.01
   end
 
   def test_observers_see_streamed_progress_and_failures
