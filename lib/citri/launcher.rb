@@ -118,7 +118,6 @@ module Citri
       prompt = $stdin.binmode.read.force_encoding('UTF-8')
       request = {messages: [{role: 'user', content: prompt}], stream: true}
       LocalClient.new(engine).post('/v1/chat/completions', request) do |event|
-        abort "citri: #{event.dig('error', 'message')}" if event['error']
         delta = event.dig('choices', 0, 'delta') || {}
         $stderr.write(delta['reasoning_content']) if delta['reasoning_content']
         $stdout.write(delta['content']) if delta['content']

@@ -1,4 +1,5 @@
 require 'json'
+require 'stringio'
 require 'rack'
 require 'rack/mock_request'
 
@@ -34,15 +35,16 @@ module Citri
     end
 
     # Yields each decoded event of a streamed request; returns the JSON
-    # document of a buffered one.
+    # document of a buffered one. Raises Error if the request fails, even in the
+    # middle of a stream, with what the application wrote to rack.errors.
     def post(path, request)
-      env = Rack::MockRequest.env_for(path, method: 'POST', input: JSON.generate(request), 'CONTENT_TYPE' => 'application/json')
+      errors = StringIO.new
+      env = Rack::MockRequest.env_for(path, method: 'POST', input: JSON.generate(request),
+                                      'CONTENT_TYPE' => 'application/json', 'rack.errors' => errors)
       status, _headers, body = @app.call(env)
       unless status == 200
-        text = +''
-        body.each { |s| text << s }
         body.close if body.respond_to?(:close)
-        raise Error, JSON.parse(text).dig('error', 'message') || "status #{status}"
+        raise Error, errors.string.empty? ? "status #{status}" : errors.string.chomp
       end
       unless block_given?
         text = +''
@@ -50,7 +52,12 @@ module Citri
         body.close if body.respond_to?(:close)
         return JSON.parse(text)
       end
-      parser = EventParser.new { |data| yield JSON.parse(data) unless data == '[DONE]' }
+      failed = false
+      parser = EventParser.new do |data|
+        next if data == '[DONE]'
+        event = JSON.parse(data)
+        event['error'] ? failed = true : yield(event)
+      end
       begin
         if body.respond_to?(:each)
           body.each { |s| parser.write(s) }
@@ -60,6 +67,7 @@ module Citri
       ensure
         body.close if body.respond_to?(:close)
       end
+      raise Error, errors.string.chomp if failed
       nil
     end
   end

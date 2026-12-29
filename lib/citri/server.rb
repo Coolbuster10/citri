@@ -1,6 +1,7 @@
 require 'ipaddr'
 require 'rack'
 require 'rackup'
+require_relative 'error_log'
 require_relative 'open_ai'
 
 module Citri
@@ -42,10 +43,10 @@ module Citri
     def self.app(engine, ui = ui_dir, host: nil)
       files = Rack::Files.new(ui)
       local = host && loopback?(host)
-      lambda do |env|
+      ErrorLog.new(lambda do |env|
         if local && !local_authority?(env['HTTP_HOST'])
           message = refused_host(env['HTTP_HOST'])
-          warn "citri: #{message}"
+          env['rack.errors'].puts(message)
           next [400, {'content-type' => 'text/plain'}, ["#{message}\n"]]
         end
         path = env['PATH_INFO'].to_s
@@ -55,7 +56,7 @@ module Citri
         type = MIME_TYPES[File.extname(env['PATH_INFO'])]
         headers = headers.merge('content-type' => type) if type && status == 200
         [status, headers, body]
-      end
+      end)
     end
 
     def self.run(engine, host: '127.0.0.1', port: 8080)
