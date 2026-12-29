@@ -28,7 +28,8 @@ module Citri
   # text for it.
   #
   # Why a request failed goes to rack.errors; ErrorLog adds the request and the
-  # status.
+  # status. So an engine raises if a request fails, calls request.errors.puts if
+  # one succeeds with a problem, and uses warn for what is not about a request.
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
@@ -36,8 +37,9 @@ module Citri
 
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols. cache_key is deprecated:
-    # the prompt cache goes by the prompt alone.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, keyword_init: true)
+    # the prompt cache goes by the prompt alone. errors is rack.errors, for the
+    # problems of a request that does not fail.
+    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, :errors, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n
@@ -287,7 +289,8 @@ module Citri
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key)
+      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key,
+                            errors: env['rack.errors'])
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens

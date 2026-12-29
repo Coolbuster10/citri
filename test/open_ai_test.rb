@@ -13,7 +13,7 @@ class OpenAITest < Minitest::Test
     include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
     attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
-    attr_accessor :pieces, :failure
+    attr_accessor :pieces, :failure, :problem
 
     def initialize(pieces: [], seed: nil, max_output_tokens: nil)
       @model_id, @context_size, @pieces, @default_seed, @max_output_tokens = 'fake', 16, pieces, seed, max_output_tokens
@@ -33,6 +33,7 @@ class OpenAITest < Minitest::Test
       timings.start_prompt(prepared.prompt_tokens, 0)
       timings.advance_prompt(prepared.prompt_tokens)
       raise failure if failure
+      request.errors.puts(problem) if problem
       timings.finish_prompt
       output = Output.new(request.stops) { |s| yield :content, s }
       reason = catch(:stop) do
@@ -256,6 +257,8 @@ class OpenAITest < Minitest::Test
       assert_equal "GET /v1/other?a=b 404: Unknown endpoint\n", log.('/v1/other?a=b')
       assert_equal "GET /missing.js 404\n", log.('/missing.js')
       assert_equal "GET /a\\x0aPOST\\x20/b 404\n", log.('/', 'PATH_INFO' => "/a\nPOST /b")
+      engine.problem = 'odd reply'
+      [false, true].each { |stream| assert_equal "POST #{completions} 200: odd reply\n", log.(completions, JSON.generate(prompt: 'x', stream: stream)) }
       engine.failure = IOError.new('spill failed')
       # The client is told less than the log. A stream's status was sent before.
       assert_match(%r{\APOST #{completions} 500: \S+open_ai_test.rb:\d+:in .*spill failed \(IOError\)\n\s+from }, log.(completions, '{"prompt": "x"}'))
