@@ -34,8 +34,34 @@ module Citri
   module OpenAI
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    RANDOM_SEED = 0xffffffff # llama.cpp's, also written as -1
+
+    # The fields of a completion request that have an effect here or in an engine.
+    REQUEST_FIELDS = (SAMPLE_FIELDS + %w[
+      model messages prompt tools tool_choice chat_template_kwargs reasoning_effort continue_final_message add_generation_prompt
+      thinking_budget_tokens repeat_penalty seed stop max_tokens max_completion_tokens n_predict cache_prompt prompt_cache_key
+      stream stream_options timings_per_token return_progress]).freeze
+    # Labels, the choice of a slot (there is one), and extra diagnostics. They cannot change an answer.
+    INERT_FIELDS = %w[user metadata store service_tier safety_identifier id_slot verbose response_fields sse_ping_interval reasoning_control].freeze
+    # They promise the form of the answer. A client would take anything else for that form, so these are refused.
+    PROMISES = {'grammar' => [''], 'json_schema' => [], 'response_format' => [{'type' => 'text'}]}.freeze
+    # Other settings are ignored with a line in the log, so that a newer client still gets its answer.
+    # These values leave them off anyway.
+    OFF_VALUES = {
+      'n' => [1], 'logprobs' => [false], 'top_logprobs' => [0], 'n_probs' => [0], 'logit_bias' => [{}, []], 'echo' => [false],
+      'suffix' => [''], 'parallel_tool_calls' => [true], 'frequency_penalty' => [0], 'reasoning_format' => %w[auto deepseek]
+    }.freeze
     TEXT_TOOLS = {'/apply-template' => :render, '/tokenize' => :tokenize, '/detokenize' => :detokenize}.freeze
     ROUTES = [*%w[/v1 /props /slots /health /tools], *TEXT_TOOLS.keys].freeze
+
+    @told = {}
+
+    # What a request asks for and does not get exactly. One line in the log for each, not one per request.
+    def self.note_once(text)
+      return if @told[text]
+      @told[text] = true
+      warn "citri: #{text}"
+    end
 
     # Reported as llama-server does, so that clients can shorten the chat.
     # An answer that could not be finished, with a message for whoever reads the chat.
@@ -291,7 +317,7 @@ module Citri
       when '/tokenize'
         text = data['content']
         raise ArgumentError, 'expected text content' unless text.is_a?(String)
-        raise ArgumentError, 'with_pieces is unsupported' if data['with_pieces']
+        OpenAI.note_once('with_pieces is not supported and ignored') if data['with_pieces']
         special = data.fetch('add_special', false)
         {tokens: text.empty? && !special ? [] : tokenize(text, special: special, parse: data.fetch('parse_special', true))}
       when '/detokenize'
@@ -314,14 +340,18 @@ module Citri
       raise ArgumentError, 'continuing a partial assistant message is unsupported'
     end
 
-    def completion(data, chat)
-      raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
-      if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
-        raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
+    def check_fields(data)
+      data.each do |name, value|
+        next if REQUEST_FIELDS.include?(name) || INERT_FIELDS.include?(name) || OFF_VALUES[name]&.include?(value) || PROMISES[name]&.include?(value)
+        raise ArgumentError, "#{name} is unsupported, an answer cannot be held to a given form" if PROMISES.key?(name)
+        OpenAI.note_once("#{name.inspect} is not supported and ignored")
       end
+    end
+
+    def completion(data, chat)
+      data = data.compact # null means unset
+      check_fields(data)
       check_continuation(data)
-      raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
-      raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
       live_timings = data.fetch('timings_per_token', false)
@@ -331,13 +361,15 @@ module Citri
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
-      raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
+      options[:top_k] = options[:top_k].to_i if options.key?(:top_k)
       # Without --seed or a seed in the request, each request samples with its own.
-      seed = data.fetch('seed') { default_seed || SecureRandom.random_number(1 << 31) }
+      seed = data.fetch('seed') { default_seed || RANDOM_SEED }
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      seed = SecureRandom.random_number(1 << 31) if seed & RANDOM_SEED == RANDOM_SEED
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
-      raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
+      raise ArgumentError, 'stop expects strings' unless stops.is_a?(Array) && stops.all?(String)
+      stops = stops.reject(&:empty?)
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
       cache_key = data['prompt_cache_key']
@@ -352,7 +384,7 @@ module Citri
       raise ContextOverflow.new(prompt_tokens, context_size) unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', max_output_tokens || room) } }
-      limit = room if limit == -1 && !data.key?('max_completion_tokens')
+      limit = room if limit == -1
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
 
